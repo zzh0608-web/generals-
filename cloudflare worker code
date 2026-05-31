@@ -1,0 +1,1300 @@
+export default {
+  async fetch(request, env, ctx) {
+    const TARGET_DOMAIN = 'events.generals.io';
+    const MIRROR_DOMAIN = 'events.generalsio.me';
+
+    const TARGET_ORIGIN = `https://${TARGET_DOMAIN}`;
+    const MIRROR_ORIGIN = `https://${MIRROR_DOMAIN}`;
+    const DISABLE_SERVICE_WORKER = true;
+
+    const proxyMap = {
+      '/_firestore_proxy': 'firestore.googleapis.com',
+      '/_cf_proxy': 'us-central1-generals-tournaments.cloudfunctions.net',
+      '/_firebase_proxy': 'firebase.googleapis.com'
+    };
+
+    const url = new URL(request.url);
+
+    function appendVary(headers, value) {
+      const old = headers.get('Vary');
+
+      if (!old) {
+        headers.set('Vary', value);
+        return;
+      }
+
+      const exists = old
+        .split(',')
+        .map(v => v.trim().toLowerCase())
+        .includes(value.toLowerCase());
+
+      if (!exists) {
+        headers.set('Vary', `${old}, ${value}`);
+      }
+    }
+
+    function getAllowedCorsOrigin(request) {
+      const origin = request.headers.get('Origin');
+      if (!origin) return null;
+
+      const allowed = new Set([
+        MIRROR_ORIGIN,
+        TARGET_ORIGIN
+      ]);
+
+      return allowed.has(origin) ? origin : null;
+    }
+
+    function applyCors(headers, request) {
+      const origin = getAllowedCorsOrigin(request);
+
+      if (origin) {
+        headers.set('Access-Control-Allow-Origin', origin);
+        headers.set('Access-Control-Allow-Credentials', 'true');
+        appendVary(headers, 'Origin');
+      }
+
+      headers.set('Access-Control-Expose-Headers', '*');
+    }
+
+    function makeOptionsResponse(request) {
+      const headers = new Headers();
+
+      applyCors(headers, request);
+
+      headers.set(
+        'Access-Control-Allow-Methods',
+        'GET, POST, PUT, PATCH, DELETE, OPTIONS'
+      );
+
+      headers.set(
+        'Access-Control-Allow-Headers',
+        request.headers.get('Access-Control-Request-Headers') ||
+          'Content-Type, Authorization, X-Requested-With, X-Firebase-GMPID, X-Goog-Api-Client, X-Goog-AuthUser'
+      );
+
+      headers.set('Access-Control-Max-Age', '86400');
+
+      return new Response(null, {
+        status: 204,
+        headers
+      });
+    }
+
+    function sanitizeTransformedHeaders(headers, contentType) {
+      const h = new Headers(headers);
+
+      h.delete('Content-Encoding');
+      h.delete('Content-Length');
+      h.delete('Content-MD5');
+      h.delete('ETag');
+      h.delete('Content-Security-Policy');
+      h.delete('Content-Security-Policy-Report-Only');
+      h.delete('Cross-Origin-Embedder-Policy');
+      h.delete('Cross-Origin-Opener-Policy');
+      h.delete('Cross-Origin-Resource-Policy');
+
+      h.set('Content-Type', contentType);
+      h.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+      h.set('Pragma', 'no-cache');
+      h.set('Expires', '0');
+
+      return h;
+    }
+
+    function makeTextResponse(text, originalResponse, contentType, request) {
+      const headers = sanitizeTransformedHeaders(
+        originalResponse.headers,
+        contentType
+      );
+
+      applyCors(headers, request);
+
+      return new Response(text, {
+        status: originalResponse.status,
+        statusText: originalResponse.statusText,
+        headers
+      });
+    }
+
+    function rewriteLocationHeader(headers) {
+      const location = headers.get('Location');
+      if (!location) return;
+
+      let newLocation = location
+        .replaceAll(`https://${TARGET_DOMAIN}`, `https://${MIRROR_DOMAIN}`)
+        .replaceAll(`http://${TARGET_DOMAIN}`, `https://${MIRROR_DOMAIN}`)
+        .replaceAll(TARGET_DOMAIN, MIRROR_DOMAIN);
+
+      for (const [proxyPath, targetHost] of Object.entries(proxyMap)) {
+        newLocation = newLocation
+          .replaceAll(`https://${targetHost}`, `https://${MIRROR_DOMAIN}${proxyPath}`)
+          .replaceAll(`http://${targetHost}`, `https://${MIRROR_DOMAIN}${proxyPath}`)
+          .replaceAll(`wss://${targetHost}`, `wss://${MIRROR_DOMAIN}${proxyPath}`)
+          .replaceAll(`ws://${targetHost}`, `wss://${MIRROR_DOMAIN}${proxyPath}`)
+          .replaceAll(targetHost, `${MIRROR_DOMAIN}${proxyPath}`);
+      }
+
+      headers.set('Location', newLocation);
+    }
+
+    function isWebSocketRequest(request) {
+      return request.headers.get('Upgrade')?.toLowerCase() === 'websocket';
+    }
+
+    function isServiceWorkerPath(pathname) {
+      const p = pathname.toLowerCase();
+
+      return (
+        p === '/service-worker.js' ||
+        p === '/sw.js' ||
+        p === '/firebase-messaging-sw.js' ||
+        p.endsWith('/service-worker.js') ||
+        p.endsWith('/sw.js') ||
+        p.includes('serviceworker') ||
+        p.includes('service-worker')
+      );
+    }
+
+    function shouldRewriteTextAsset(targetUrl, contentType) {
+      const ct = (contentType || '').toLowerCase();
+      const path = targetUrl.pathname.toLowerCase();
+
+      if (
+        ct.includes('image/') ||
+        ct.includes('audio/') ||
+        ct.includes('video/') ||
+        ct.includes('font/') ||
+        ct.includes('application/wasm') ||
+        path.endsWith('.wasm') ||
+        path.endsWith('.png') ||
+        path.endsWith('.jpg') ||
+        path.endsWith('.jpeg') ||
+        path.endsWith('.gif') ||
+        path.endsWith('.webp') ||
+        path.endsWith('.ico') ||
+        path.endsWith('.woff') ||
+        path.endsWith('.woff2') ||
+        path.endsWith('.ttf') ||
+        path.endsWith('.otf')
+      ) {
+        return false;
+      }
+
+      return (
+        ct.includes('text/html') ||
+        ct.includes('javascript') ||
+        ct.includes('ecmascript') ||
+        ct.includes('json') ||
+        ct.includes('xml') ||
+        ct.startsWith('text/') ||
+        path.endsWith('.js') ||
+        path.endsWith('.mjs') ||
+        path.endsWith('.json') ||
+        path.endsWith('.html') ||
+        path.endsWith('.css') ||
+        path.endsWith('.map')
+      );
+    }
+
+    function guessTextContentType(targetUrl, originalContentType) {
+      const path = targetUrl.pathname.toLowerCase();
+      const ct = originalContentType || '';
+
+      if (path.endsWith('.js') || path.endsWith('.mjs')) {
+        return 'application/javascript; charset=utf-8';
+      }
+
+      if (path.endsWith('.json')) {
+        return 'application/json; charset=utf-8';
+      }
+
+      if (path.endsWith('.css')) {
+        return 'text/css; charset=utf-8';
+      }
+
+      if (path.endsWith('.html')) {
+        return 'text/html; charset=utf-8';
+      }
+
+      if (ct) return ct;
+
+      return 'text/plain; charset=utf-8';
+    }
+
+    function rewriteBodyHosts(text) {
+      let out = text;
+
+      out = out
+        .replaceAll(`https://${TARGET_DOMAIN}`, `https://${MIRROR_DOMAIN}`)
+        .replaceAll(`http://${TARGET_DOMAIN}`, `https://${MIRROR_DOMAIN}`)
+        .replaceAll(`//${TARGET_DOMAIN}`, `//${MIRROR_DOMAIN}`)
+        .replaceAll(TARGET_DOMAIN, MIRROR_DOMAIN);
+
+      for (const [proxyPath, targetHost] of Object.entries(proxyMap)) {
+        const mirrorHttps = `https://${MIRROR_DOMAIN}${proxyPath}`;
+        const mirrorWss = `wss://${MIRROR_DOMAIN}${proxyPath}`;
+
+        out = out
+          .replaceAll(
+            encodeURIComponent(`https://${targetHost}`),
+            encodeURIComponent(mirrorHttps)
+          )
+          .replaceAll(
+            encodeURIComponent(`http://${targetHost}`),
+            encodeURIComponent(mirrorHttps)
+          )
+          .replaceAll(
+            encodeURIComponent(`wss://${targetHost}`),
+            encodeURIComponent(mirrorWss)
+          )
+          .replaceAll(
+            encodeURIComponent(`ws://${targetHost}`),
+            encodeURIComponent(mirrorWss)
+          )
+          .replaceAll(`https://${targetHost}`, mirrorHttps)
+          .replaceAll(`http://${targetHost}`, mirrorHttps)
+          .replaceAll(`wss://${targetHost}`, mirrorWss)
+          .replaceAll(`ws://${targetHost}`, mirrorWss)
+          .replaceAll(`//${targetHost}`, `//${MIRROR_DOMAIN}${proxyPath}`)
+          .replaceAll(targetHost, `${MIRROR_DOMAIN}${proxyPath}`);
+      }
+
+      return out;
+    }
+
+    function buildProxyRequest(request, proxyPath, targetHost) {
+      const sourceUrl = new URL(request.url);
+      const targetUrl = new URL(request.url);
+
+      targetUrl.protocol = 'https:';
+      targetUrl.hostname = targetHost;
+      targetUrl.pathname = sourceUrl.pathname.slice(proxyPath.length) || '/';
+      targetUrl.search = sourceUrl.search;
+
+      const headers = new Headers(request.headers);
+      headers.delete('Host');
+      headers.set('Origin', TARGET_ORIGIN);
+      headers.set('Referer', `${TARGET_ORIGIN}/`);
+
+      // 让上游返回未压缩内容，方便 Worker 修改和浏览器处理。
+      headers.delete('Accept-Encoding');
+
+      // hop-by-hop headers
+      headers.delete('Connection');
+      headers.delete('Keep-Alive');
+      headers.delete('Proxy-Authenticate');
+      headers.delete('Proxy-Authorization');
+      headers.delete('TE');
+      headers.delete('Trailer');
+      headers.delete('Transfer-Encoding');
+      headers.delete('Upgrade');
+
+      const init = {
+        method: request.method,
+        headers,
+        redirect: 'manual'
+      };
+
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        init.body = request.body;
+      }
+
+      if (isWebSocketRequest(request)) {
+        headers.set('Upgrade', 'websocket');
+      }
+
+      return new Request(targetUrl.toString(), init);
+    }
+
+    async function proxyTo(request, proxyPath, targetHost) {
+      const proxyReq = buildProxyRequest(request, proxyPath, targetHost);
+      const response = await fetch(proxyReq);
+
+      if (isWebSocketRequest(request)) {
+        return response;
+      }
+
+      const headers = new Headers(response.headers);
+      rewriteLocationHeader(headers);
+      applyCors(headers, request);
+
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers
+      });
+    }
+
+    function buildRuntimeHookCode() {
+      return `
+(function () {
+  var g = typeof self !== 'undefined' ? self : window;
+
+  if (g.__generalsMirrorHooked) return;
+  g.__generalsMirrorHooked = true;
+
+  var MIRROR_HOST = '${MIRROR_DOMAIN}';
+
+  var proxyMap = {
+    'firestore.googleapis.com': '/_firestore_proxy',
+    'us-central1-generals-tournaments.cloudfunctions.net': '/_cf_proxy',
+    'firebase.googleapis.com': '/_firebase_proxy'
+  };
+
+  function getBaseHref() {
+    try {
+      if (g.location && g.location.href) return g.location.href;
+    } catch (e) {}
+
+    return 'https://' + MIRROR_HOST + '/';
+  }
+
+  function getMirrorProtocol(asWebSocket) {
+    if (asWebSocket) {
+      return 'wss:';
+    }
+
+    try {
+      return g.location && g.location.protocol ? g.location.protocol : 'https:';
+    } catch (e) {
+      return 'https:';
+    }
+  }
+
+  function getMirrorHost() {
+    try {
+      return g.location && g.location.host ? g.location.host : MIRROR_HOST;
+    } catch (e) {
+      return MIRROR_HOST;
+    }
+  }
+
+  function rewriteUrl(input, asWebSocket) {
+    if (input == null) return input;
+
+    var raw = String(input);
+
+    try {
+      var u = new URL(raw, getBaseHref());
+      var proxyPath = proxyMap[u.hostname];
+
+      if (!proxyPath) {
+        return input;
+      }
+
+      var protocol = getMirrorProtocol(asWebSocket);
+
+      return protocol + '//' + getMirrorHost() +
+        proxyPath + u.pathname + u.search + u.hash;
+    } catch (e) {
+      return input;
+    }
+  }
+
+  // Request hook
+  if (g.Request) {
+    var NativeRequest = g.Request;
+
+    function MirrorRequest(input, init) {
+      try {
+        if (typeof input === 'string' || input instanceof URL) {
+          input = rewriteUrl(input, false);
+        } else if (input && input.url) {
+          var rewritten = rewriteUrl(input.url, false);
+          if (rewritten !== input.url) {
+            input = rewritten;
+          }
+        }
+      } catch (e) {}
+
+      return new NativeRequest(input, init);
+    }
+
+    MirrorRequest.prototype = NativeRequest.prototype;
+
+    try {
+      Object.setPrototypeOf(MirrorRequest, NativeRequest);
+    } catch (e) {}
+
+    g.Request = MirrorRequest;
+  }
+
+  // fetch hook
+  if (g.fetch) {
+    var nativeFetch = g.fetch;
+
+    g.fetch = function (input, init) {
+      try {
+        if (typeof input === 'string' || input instanceof URL) {
+          input = rewriteUrl(input, false);
+        } else if (input && input.url) {
+          var newUrl = rewriteUrl(input.url, false);
+
+          if (newUrl !== input.url) {
+            input = new g.Request(newUrl, input);
+          }
+        }
+      } catch (e) {}
+
+      return nativeFetch.call(this, input, init);
+    };
+  }
+
+  // XMLHttpRequest hook
+  if (g.XMLHttpRequest) {
+    var nativeOpen = g.XMLHttpRequest.prototype.open;
+
+    g.XMLHttpRequest.prototype.open = function (method, url) {
+      var args = Array.prototype.slice.call(arguments);
+      args[1] = rewriteUrl(args[1], false);
+      return nativeOpen.apply(this, args);
+    };
+  }
+
+  // WebSocket hook
+  if (g.WebSocket) {
+    var NativeWebSocket = g.WebSocket;
+
+    function MirrorWebSocket(url, protocols) {
+      var newUrl = rewriteUrl(url, true);
+
+      if (protocols !== undefined) {
+        return new NativeWebSocket(newUrl, protocols);
+      }
+
+      return new NativeWebSocket(newUrl);
+    }
+
+    MirrorWebSocket.prototype = NativeWebSocket.prototype;
+
+    try {
+      Object.setPrototypeOf(MirrorWebSocket, NativeWebSocket);
+    } catch (e) {}
+
+    MirrorWebSocket.CONNECTING = NativeWebSocket.CONNECTING;
+    MirrorWebSocket.OPEN = NativeWebSocket.OPEN;
+    MirrorWebSocket.CLOSING = NativeWebSocket.CLOSING;
+    MirrorWebSocket.CLOSED = NativeWebSocket.CLOSED;
+
+    g.WebSocket = MirrorWebSocket;
+  }
+
+  // EventSource hook
+  if (g.EventSource) {
+    var NativeEventSource = g.EventSource;
+
+    function MirrorEventSource(url, options) {
+      return new NativeEventSource(rewriteUrl(url, false), options);
+    }
+
+    MirrorEventSource.prototype = NativeEventSource.prototype;
+
+    try {
+      Object.setPrototypeOf(MirrorEventSource, NativeEventSource);
+    } catch (e) {}
+
+    g.EventSource = MirrorEventSource;
+  }
+
+  // Worker hook
+  if (g.Worker) {
+    var NativeWorker = g.Worker;
+
+    function MirrorWorker(scriptURL, options) {
+      return new NativeWorker(rewriteUrl(scriptURL, false), options);
+    }
+
+    MirrorWorker.prototype = NativeWorker.prototype;
+
+    try {
+      Object.setPrototypeOf(MirrorWorker, NativeWorker);
+    } catch (e) {}
+
+    g.Worker = MirrorWorker;
+  }
+
+  // SharedWorker hook
+  if (g.SharedWorker) {
+    var NativeSharedWorker = g.SharedWorker;
+
+    function MirrorSharedWorker(scriptURL, options) {
+      return new NativeSharedWorker(rewriteUrl(scriptURL, false), options);
+    }
+
+    MirrorSharedWorker.prototype = NativeSharedWorker.prototype;
+
+    try {
+      Object.setPrototypeOf(MirrorSharedWorker, NativeSharedWorker);
+    } catch (e) {}
+
+    g.SharedWorker = MirrorSharedWorker;
+  }
+
+  // WorkerGlobalScope importScripts hook
+  if (g.importScripts) {
+    var nativeImportScripts = g.importScripts;
+
+    g.importScripts = function () {
+      var args = Array.prototype.slice.call(arguments).map(function (url) {
+        return rewriteUrl(url, false);
+      });
+
+      return nativeImportScripts.apply(this, args);
+    };
+  }
+
+  // sendBeacon hook
+  try {
+    if (g.navigator && g.navigator.sendBeacon) {
+      var nativeSendBeacon = g.navigator.sendBeacon.bind(g.navigator);
+
+      g.navigator.sendBeacon = function (url, data) {
+        return nativeSendBeacon(rewriteUrl(url, false), data);
+      };
+    }
+  } catch (e) {}
+  try {
+    if (g.navigator && g.navigator.serviceWorker) {
+      g.navigator.serviceWorker.getRegistrations().then(function (regs) {
+        regs.forEach(function (reg) {
+          reg.unregister();
+        });
+      }).catch(function () {});
+
+      var nativeRegister = g.navigator.serviceWorker.register;
+
+      if (nativeRegister) {
+        g.navigator.serviceWorker.register = function () {
+          return Promise.reject(new Error('Service Worker disabled on mirror'));
+        };
+      }
+    }
+  } catch (e) {}
+})();`;
+    }
+
+    function buildHijackerScript() {
+      return `<script>
+${buildRuntimeHookCode()}
+</script>`;
+    }
+
+    function buildCustomUIScript() {
+      return `
+<style>
+@keyframes slideIn {
+  from { transform: translateX(100%); opacity: 0; }
+  to { transform: translateX(0); opacity: 1; }
+}
+@keyframes fadeIn {
+  from { opacity: 0; transform: scale(0.95); }
+  to { opacity: 1; transform: scale(1); }
+}
+.auth-panel {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  z-index: 99999;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  animation: slideIn 0.3s ease-out;
+}
+.auth-toggle {
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  width: 56px;
+  height: 56px;
+  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  border-radius: 50%;
+  box-shadow: 0 4px 20px rgba(102, 126, 234, 0.4);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  border: none;
+  color: white;
+  font-size: 24px;
+  -webkit-tap-highlight-color: transparent;
+}
+.auth-toggle:hover {
+  transform: scale(1.1);
+  box-shadow: 0 6px 30px rgba(102, 126, 234, 0.6);
+}
+.auth-toggle:active {
+  transform: scale(0.95);
+}
+.auth-content {
+  position: absolute;
+  bottom: 70px;
+  right: 0;
+  width: min(340px, calc(100vw - 40px));
+  max-height: min(500px, calc(100vh - 120px));
+  background: white;
+  border-radius: 16px;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.15);
+  overflow: hidden;
+  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  transform-origin: bottom right;
+}
+.auth-content.collapsed {
+  opacity: 0;
+  transform: scale(0.8);
+  pointer-events: none;
+}
+.auth-header {
+  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  color: white;
+  padding: 20px;
+  font-weight: 600;
+  font-size: 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.auth-body {
+  padding: 20px;
+  max-height: min(400px, calc(100vh - 200px));
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.auth-body::-webkit-scrollbar {
+  width: 6px;
+}
+.auth-body::-webkit-scrollbar-thumb {
+  background: #ddd;
+  border-radius: 3px;
+}
+.input-group {
+  margin-bottom: 16px;
+}
+.input-label {
+  display: block;
+  font-size: 13px;
+  font-weight: 500;
+  color: #555;
+  margin-bottom: 8px;
+}
+.input-field {
+  width: 100%;
+  padding: 12px 16px;
+  border: 2px solid #e0e0e0;
+  border-radius: 8px;
+  font-size: 16px;
+  transition: all 0.2s;
+  box-sizing: border-box;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.input-field:focus {
+  outline: none;
+  border-color: #667eea;
+  box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
+}
+.btn {
+  width: 100%;
+  padding: 12px;
+  border: none;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  -webkit-tap-highlight-color: transparent;
+}
+.btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.btn-primary {
+  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  color: white;
+  box-shadow: 0 4px 12px rgba(102, 126, 234, 0.3);
+}
+.btn-primary:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 16px rgba(102, 126, 234, 0.4);
+}
+.btn-primary:active {
+  transform: translateY(0);
+}
+.btn-secondary {
+  background: #f5f5f5;
+  color: #666;
+  margin-top: 8px;
+}
+.btn-secondary:hover {
+  background: #e0e0e0;
+}
+.account-list {
+  margin-top: 20px;
+}
+.account-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px;
+  background: #f8f9fa;
+  border-radius: 8px;
+  margin-bottom: 8px;
+  transition: all 0.2s;
+  animation: fadeIn 0.3s ease-out;
+}
+.account-item:hover {
+  background: #e9ecef;
+  transform: translateX(-2px);
+}
+.account-info {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  min-width: 0;
+}
+.account-avatar {
+  width: 36px;
+  height: 36px;
+  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: white;
+  font-weight: 600;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+.account-details {
+  flex: 1;
+  min-width: 0;
+}
+.account-name {
+  font-weight: 600;
+  font-size: 14px;
+  color: #333;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-uid {
+  font-size: 12px;
+  color: #999;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.icon-btn {
+  width: 32px;
+  height: 32px;
+  border: none;
+  background: white;
+  border-radius: 6px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.2s;
+  font-size: 16px;
+  -webkit-tap-highlight-color: transparent;
+}
+.icon-btn:hover {
+  background: #667eea;
+  color: white;
+  transform: scale(1.1);
+}
+.status-message {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  text-align: center;
+  animation: fadeIn 0.3s ease-out;
+}
+.status-loading {
+  background: #e3f2fd;
+  color: #1976d2;
+}
+.status-success {
+  background: #e8f5e9;
+  color: #388e3c;
+}
+.status-error {
+  background: #ffebee;
+  color: #d32f2f;
+}
+.divider {
+  height: 1px;
+  background: #e0e0e0;
+  margin: 16px 0;
+}
+.empty-state {
+  text-align: center;
+  padding: 30px 20px;
+  color: #999;
+}
+.empty-icon {
+  font-size: 48px;
+  margin-bottom: 12px;
+  opacity: 0.5;
+}
+@media (max-width: 480px) {
+  .auth-panel {
+    right: 12px;
+    bottom: 12px;
+  }
+  .auth-content {
+    right: 0;
+    width: calc(100vw - 24px);
+    max-height: calc(100vh - 96px);
+  }
+}
+</style>
+
+<script>
+window.addEventListener('DOMContentLoaded', function () {
+  try {
+    var officialBtn = document.querySelector('a[href*="generals.io/?eventGetUsername"]');
+    if (officialBtn) officialBtn.style.display = 'none';
+  } catch (e) {}
+
+  var STORAGE_KEY = 'generals_accounts';
+
+  function escapeHtml(str) {
+    return String(str || '').replace(/[&<>"']/g, function (c) {
+      return {
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+      }[c];
+    });
+  }
+
+  function getAccounts() {
+    try {
+      var raw = localStorage.getItem(STORAGE_KEY) || '[]';
+      var parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function saveAccounts(accounts) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(accounts));
+    } catch (e) {}
+  }
+
+  function addAccount(uid, name) {
+    var accounts = getAccounts();
+    var exists = accounts.some(function (a) {
+      return a.uid === uid;
+    });
+
+    if (!exists) {
+      accounts.unshift({
+        uid: uid,
+        name: name || ('账号 ' + uid.slice(0, 8)),
+        addedAt: Date.now()
+      });
+
+      if (accounts.length > 10) accounts.pop();
+      saveAccounts(accounts);
+    }
+  }
+
+  function removeAccount(uid) {
+    var accounts = getAccounts().filter(function (a) {
+      return a.uid !== uid;
+    });
+
+    saveAccounts(accounts);
+  }
+
+  var panel = document.createElement('div');
+  panel.className = 'auth-panel';
+
+  panel.innerHTML =
+    '<div class="auth-content collapsed" id="authContent">' +
+      '<div class="auth-header">' +
+        '<span>🔐</span>' +
+        '<span>账号管理</span>' +
+      '</div>' +
+      '<div class="auth-body">' +
+        '<div class="input-group">' +
+          '<label class="input-label">账号 UID</label>' +
+          '<input type="text" id="uidInput" class="input-field" placeholder="输入你的 UID" autocomplete="off" autocapitalize="off" spellcheck="false" />' +
+        '</div>' +
+        '<div class="input-group">' +
+          '<label class="input-label">备注名称（可选）</label>' +
+          '<input type="text" id="nameInput" class="input-field" placeholder="给账号起个名字" autocomplete="off" />' +
+        '</div>' +
+        '<button class="btn btn-primary" id="loginBtn">' +
+          '<span>🚀</span>' +
+          '<span>立即登录</span>' +
+        '</button>' +
+        '<button class="btn btn-secondary" id="saveBtn">' +
+          '<span>💾</span>' +
+          '<span>保存账号</span>' +
+        '</button>' +
+        '<div id="statusMsg" style="display:none"></div>' +
+        '<div class="divider"></div>' +
+        '<div class="account-list" id="accountList"></div>' +
+      '</div>' +
+    '</div>' +
+    '<button class="auth-toggle" id="authToggle" type="button">🔑</button>';
+
+  document.body.appendChild(panel);
+
+  var toggle = document.getElementById('authToggle');
+  var content = document.getElementById('authContent');
+  var uidInput = document.getElementById('uidInput');
+  var nameInput = document.getElementById('nameInput');
+  var loginBtn = document.getElementById('loginBtn');
+  var saveBtn = document.getElementById('saveBtn');
+  var statusMsg = document.getElementById('statusMsg');
+  var accountList = document.getElementById('accountList');
+
+  var isExpanded = false;
+
+  toggle.addEventListener('click', function () {
+    isExpanded = !isExpanded;
+    content.classList.toggle('collapsed', !isExpanded);
+    toggle.textContent = isExpanded ? '✕' : '🔑';
+  });
+
+  function showStatus(message, type) {
+    statusMsg.className = 'status-message status-' + type;
+    statusMsg.textContent = message;
+    statusMsg.style.display = 'block';
+
+    if (type !== 'loading') {
+      setTimeout(function () {
+        statusMsg.style.display = 'none';
+      }, 3000);
+    }
+  }
+
+  function renderAccounts() {
+    var accounts = getAccounts();
+
+    if (accounts.length === 0) {
+      accountList.innerHTML =
+        '<div class="empty-state">' +
+          '<div class="empty-icon">📭</div>' +
+          '<div>暂无保存的账号</div>' +
+        '</div>';
+      return;
+    }
+
+    accountList.innerHTML = accounts.map(function (acc) {
+      var safeName = escapeHtml(acc.name);
+      var safeUid = escapeHtml(acc.uid);
+      var avatar = escapeHtml((acc.name || '?').charAt(0).toUpperCase());
+
+      return (
+        '<div class="account-item">' +
+          '<div class="account-info" data-uid="' + safeUid + '">' +
+            '<div class="account-avatar">' + avatar + '</div>' +
+            '<div class="account-details">' +
+              '<div class="account-name">' + safeName + '</div>' +
+              '<div class="account-uid">UID: ' + safeUid.slice(0, 12) + '...</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="account-actions">' +
+            '<button class="icon-btn" data-action="delete" data-uid="' + safeUid + '" title="删除" type="button">🗑️</button>' +
+          '</div>' +
+        '</div>'
+      );
+    }).join('');
+
+    Array.prototype.forEach.call(
+      accountList.querySelectorAll('.account-info'),
+      function (el) {
+        el.addEventListener('click', function () {
+          doLogin(this.getAttribute('data-uid'));
+        });
+      }
+    );
+
+    Array.prototype.forEach.call(
+      accountList.querySelectorAll('[data-action="delete"]'),
+      function (el) {
+        el.addEventListener('click', function (e) {
+          e.stopPropagation();
+
+          if (confirm('确定删除这个账号？')) {
+            removeAccount(this.getAttribute('data-uid'));
+            renderAccounts();
+          }
+        });
+      }
+    );
+  }
+
+  function doLogin(uid) {
+    uid = String(uid || '').trim();
+
+    if (!uid) {
+      showStatus('请输入 UID', 'error');
+      return;
+    }
+
+    showStatus('正在验证...', 'loading');
+    loginBtn.disabled = true;
+
+    window.location.href = '/_api/secure_login?uid=' + encodeURIComponent(uid);
+  }
+
+  loginBtn.addEventListener('click', function () {
+    doLogin(uidInput.value);
+  });
+
+  saveBtn.addEventListener('click', function () {
+    var uid = String(uidInput.value || '').trim();
+    var name = String(nameInput.value || '').trim();
+
+    if (!uid) {
+      showStatus('请输入 UID', 'error');
+      return;
+    }
+
+    addAccount(uid, name);
+    showStatus('保存成功！', 'success');
+
+    uidInput.value = '';
+    nameInput.value = '';
+
+    renderAccounts();
+  });
+
+  uidInput.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      loginBtn.click();
+    }
+  });
+
+  renderAccounts();
+});
+</script>`;
+    }
+
+
+    if (request.method === 'OPTIONS') {
+      return makeOptionsResponse(request);
+    }
+
+    if (DISABLE_SERVICE_WORKER && isServiceWorkerPath(url.pathname)) {
+      return new Response(
+        `
+self.addEventListener('install', function (event) {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', function (event) {
+  event.waitUntil(
+    self.registration.unregister().catch(function () {})
+  );
+});
+`,
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+            'Service-Worker-Allowed': '/'
+          }
+        }
+      );
+    }
+    if (url.pathname === '/_mirror_runtime_hook.js') {
+      return new Response(buildRuntimeHookCode(), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0'
+        }
+      });
+    }
+
+    if (url.pathname === '/_api/secure_login') {
+      const uid = url.searchParams.get('uid');
+
+      if (!uid) {
+        return new Response('UID is required', {
+          status: 400,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store'
+          }
+        });
+      }
+
+      const officialApiUrl =
+        `https://generals.io/api/event/getEncryptedUsername?u=${encodeURIComponent(uid)}`;
+
+      const apiReq = new Request(officialApiUrl, {
+        method: 'GET',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          'Accept': '*/*',
+          'Referer': 'https://generals.io/',
+          'Origin': 'https://generals.io'
+        },
+        redirect: 'manual'
+      });
+
+      try {
+        const apiRes = await fetch(apiReq);
+        let token = await apiRes.text();
+
+        token = token.trim().replace(/^"|"$/g, '');
+
+        if (!token || token.toLowerCase().includes('error')) {
+          return new Response(
+            '鉴权失败: 无法获取有效的凭证（UID 错误？）<br><a href="/">返回首页</a>',
+            {
+              status: 400,
+              headers: {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'no-store'
+              }
+            }
+          );
+        }
+
+        const successUrl =
+          `https://${MIRROR_DOMAIN}/?encryptedUser=${encodeURIComponent(token)}`;
+
+        return Response.redirect(successUrl, 302);
+      } catch (err) {
+        return new Response('后端通信故障: ' + err.message, {
+          status: 500,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store'
+          }
+        });
+      }
+    }
+
+
+    for (const [proxyPath, targetHost] of Object.entries(proxyMap)) {
+      if (url.pathname === proxyPath || url.pathname.startsWith(proxyPath + '/')) {
+        return proxyTo(request, proxyPath, targetHost);
+      }
+    }
+
+    // ==============================
+    // 6. 请求主站内容
+    // ==============================
+
+    const targetUrl = new URL(request.url);
+    targetUrl.protocol = 'https:';
+    targetUrl.hostname = TARGET_DOMAIN;
+
+    const mainHeaders = new Headers(request.headers);
+
+    mainHeaders.delete('Host');
+    mainHeaders.set('Origin', TARGET_ORIGIN);
+    mainHeaders.set('Referer', `${TARGET_ORIGIN}/`);
+    mainHeaders.delete('Accept-Encoding');
+
+    mainHeaders.delete('Connection');
+    mainHeaders.delete('Keep-Alive');
+    mainHeaders.delete('Proxy-Authenticate');
+    mainHeaders.delete('Proxy-Authorization');
+    mainHeaders.delete('TE');
+    mainHeaders.delete('Trailer');
+    mainHeaders.delete('Transfer-Encoding');
+
+    if (!isWebSocketRequest(request)) {
+      mainHeaders.delete('Upgrade');
+    }
+
+    const mainInit = {
+      method: request.method,
+      headers: mainHeaders,
+      redirect: 'manual'
+    };
+
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      mainInit.body = request.body;
+    }
+
+    const mainRequest = new Request(targetUrl.toString(), mainInit);
+    const response = await fetch(mainRequest);
+
+    if (isWebSocketRequest(request)) {
+      return response;
+    }
+
+    const contentType = response.headers.get('Content-Type') || '';
+    if (contentType.toLowerCase().includes('text/html')) {
+      let text = await response.text();
+
+      text = rewriteBodyHosts(text);
+
+      const hijackerScript = buildHijackerScript();
+      const customUIScript = buildCustomUIScript();
+      if (/<head[\s\S]*?>/i.test(text)) {
+        text = text.replace(/(<head[\s\S]*?>)/i, '$1\n' + hijackerScript);
+      } else {
+        text = hijackerScript + '\n' + text;
+      }
+
+      if (/<\/body>/i.test(text)) {
+        text = text.replace(/(<\/body>)/i, customUIScript + '\n$1');
+      } else {
+        text += '\n' + customUIScript;
+      }
+
+      return makeTextResponse(
+        text,
+        response,
+        'text/html; charset=utf-8',
+        request
+      );
+    }
+
+    if (shouldRewriteTextAsset(targetUrl, contentType)) {
+      let text = await response.text();
+
+      text = rewriteBodyHosts(text);
+
+      const outputContentType = guessTextContentType(targetUrl, contentType);
+
+      return makeTextResponse(
+        text,
+        response,
+        outputContentType,
+        request
+      );
+    }
+
+    const headers = new Headers(response.headers);
+    rewriteLocationHeader(headers);
+    applyCors(headers, request);
+
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers
+    });
+  }
+};
